@@ -36,7 +36,7 @@ import org.apache.celeborn.common.exception.CelebornException
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{DiskInfo, WorkerInfo, WorkerPartitionLocationInfo}
-import org.apache.celeborn.common.metrics.MetricsSystem
+import org.apache.celeborn.common.metrics.{MetricsSystem, WorkerStats}
 import org.apache.celeborn.common.metrics.source.{JVMCPUSource, JVMSource, ResourceConsumptionSource, Role, SystemMiscSource, ThreadPoolSource}
 import org.apache.celeborn.common.network.{CelebornRackResolver, TransportContext}
 import org.apache.celeborn.common.network.protocol.TransportMessagesHelper
@@ -56,6 +56,7 @@ import org.apache.celeborn.server.common.{HttpService, Service}
 import org.apache.celeborn.service.deploy.worker.congestcontrol.CongestionController
 import org.apache.celeborn.service.deploy.worker.memory.{ChannelsLimiter, MemoryManager}
 import org.apache.celeborn.service.deploy.worker.memory.MemoryManager.ServingState
+import org.apache.celeborn.service.deploy.worker.metrics.{ScaleMetricCollector, ScaleMetricCollectorContext}
 import org.apache.celeborn.service.deploy.worker.monitor.JVMQuake
 import org.apache.celeborn.service.deploy.worker.profiler.JVMProfiler
 import org.apache.celeborn.service.deploy.worker.storage.{PartitionFilesSorter, StorageManager}
@@ -190,6 +191,15 @@ private[celeborn] class Worker(
 
   val memoryManager: MemoryManager = MemoryManager.initialize(conf, storageManager, workerSource)
   memoryManager.registerMemoryListener(storageManager)
+
+  private val scaleMetricCollector =
+    if (conf.scaleMetricsEnabled) {
+      Some(Utils.instantiateClassWithCelebornConf[ScaleMetricCollector](
+        conf.scaleMetricCollectorClassName,
+        conf))
+    } else {
+      None
+    }
 
   val partitionsSorter = new PartitionFilesSorter(memoryManager, conf, workerSource)
 
@@ -557,6 +567,14 @@ private[celeborn] class Worker(
     }.toMap.asJava
     val diskInfos = workerInfo.updateThenGetDiskInfos(currentDiskMap).asScala.values.toSeq
     workerStatusManager.checkIfNeedTransitionStatus()
+    val workerStats: Option[WorkerStats] =
+      try {
+        scaleMetricCollector.flatMap(_.currentWorkerStats())
+      } catch {
+        case NonFatal(e) =>
+          logWarning("Failed to read worker scaling metrics", e)
+          None
+      }
     val response = masterClient.askSync[HeartbeatFromWorkerResponse](
       HeartbeatFromWorker(
         host,
@@ -568,7 +586,8 @@ private[celeborn] class Worker(
         handleResourceConsumption(),
         activeShuffleKeys,
         highWorkload,
-        workerStatusManager.currentWorkerStatus),
+        workerStatusManager.currentWorkerStatus,
+        workerStats),
       classOf[HeartbeatFromWorkerResponse])
     handleHeartbeatResponse(response)
   }
@@ -594,10 +613,15 @@ private[celeborn] class Worker(
   }
 
   override def initialize(): Unit = {
+    // Exit requests can arrive as soon as the HTTP server or heartbeats start.
+    workerStatusManager.init(this)
     super.initialize()
     logInfo(s"Starting Worker $host:$pushPort:$fetchPort:$replicatePort" +
       s" with ${workerInfo.diskInfos} slots.")
     registerWithMaster()
+    scaleMetricCollector.foreach(_.init(new ScaleMetricCollectorContext(
+      memoryManager,
+      storageManager)))
 
     // start heartbeat
     sendHeartbeatTask = forwardMessageScheduler.scheduleWithFixedDelay(
@@ -642,7 +666,6 @@ private[celeborn] class Worker(
     pushDataHandler.init(this)
     replicateHandler.init(this)
     fetchHandler.init(this)
-    workerStatusManager.init(this)
 
     controller.init(this)
     rpcEnv.setupEndpoint(RpcNameConstants.WORKER_EP, controller)
@@ -658,6 +681,8 @@ private[celeborn] class Worker(
   override def stop(exitKind: Int): Unit = {
     if (!stopped) {
       logInfo("Stopping Worker.")
+
+      scaleMetricCollector.foreach(collector => Utils.tryLogNonFatalError(collector.stop()))
 
       if (jvmProfiler != null) {
         jvmProfiler.stop()
@@ -1055,13 +1080,47 @@ private[celeborn] class Worker(
     sb.toString()
   }
 
-  override def exit(exitType: String): String = {
+  @volatile private var effectiveDecommissionTimeoutMs: Long =
+    conf.workerDecommissionForceExitTimeout
+
+  private[worker] def decommissionTimeoutMs: Long = effectiveDecommissionTimeoutMs
+
+  // Called under the status manager's lock, only for an accepted decommission request.
+  private[worker] def configureDecommissionTimeout(timeoutMs: Option[Long]): Unit = {
+    val effectiveTimeoutMs = timeoutMs.getOrElse(conf.workerDecommissionForceExitTimeout)
+    effectiveDecommissionTimeoutMs = effectiveTimeoutMs
+    ShutdownHookManager.get().updateTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
+    logInfo(s"Worker decommission with forceExitTimeout=${effectiveTimeoutMs}ms " +
+      s"(source=${if (timeoutMs.isDefined) "exit API" else "config"}).")
+  }
+
+  override def exit(exitType: String): String = exit(exitType, null)
+
+  override def exit(exitType: String, timeout: String): String = {
     exitType.toUpperCase(Locale.ROOT) match {
       case "DECOMMISSION" =>
-        ShutdownHookManager.get().updateTimeout(
-          conf.workerDecommissionForceExitTimeout,
-          TimeUnit.MILLISECONDS)
-        workerStatusManager.doTransition(WorkerEventType.Decommission)
+        val overrideMs: Option[Long] =
+          if (timeout != null && timeout.nonEmpty) {
+            try {
+              val ms = Utils.timeStringAsMs(timeout)
+              if (ms > 0) Some(ms)
+              else {
+                logWarning(s"Invalid exit timeout '$timeout', falling back to config. " +
+                  "Use a positive duration like 600s / 30m / 1h.")
+                None
+              }
+            } catch {
+              case NonFatal(e) =>
+                logWarning(
+                  s"Unparseable exit timeout '$timeout', falling back to config. " +
+                    "Use a positive duration like 600s / 30m / 1h.",
+                  e)
+                None
+            }
+          } else {
+            None
+          }
+        workerStatusManager.doTransition(WorkerEventType.Decommission, overrideMs)
       case "GRACEFUL" =>
         workerStatusManager.doTransition(WorkerEventType.Graceful)
       case "IMMEDIATELY" =>
@@ -1082,6 +1141,8 @@ private[celeborn] class Worker(
     // make master remove this worker from excluded list.
     logInfo("Worker start to shutdown gracefully")
     workerStatusManager.transitionState(State.InGraceFul)
+    // Reject new writes before the master report, which can block on retries.
+    shutdown.set(true)
     try {
       masterClient.askSync(
         ReportWorkerUnavailable(List(workerInfo).asJava),
@@ -1092,7 +1153,6 @@ private[celeborn] class Worker(
           s"Fail report to master, need wait PartitionLocation auto release: \n$partitionLocationInfo",
           e)
     }
-    shutdown.set(true)
     val interval = conf.workerGracefulShutdownCheckSlotsFinishedInterval
     val timeout = conf.workerGracefulShutdownCheckSlotsFinishedTimeoutMs
     var waitTimes = 0
@@ -1134,10 +1194,11 @@ private[celeborn] class Worker(
     if (workerStatusManager.currentWorkerStatus.getState != State.InDecommission) {
       workerStatusManager.transitionState(State.InDecommission)
     }
-    sendWorkerDecommissionToMaster()
+    // Reject new writes before the master report, which can block on retries.
     shutdown.set(true)
+    sendWorkerDecommissionToMaster()
     val interval = conf.workerDecommissionCheckInterval
-    val timeout = conf.workerDecommissionForceExitTimeout
+    val timeout = decommissionTimeoutMs
     var waitTimes = 0
 
     def waitTime: Long = waitTimes * interval
@@ -1163,6 +1224,8 @@ private[celeborn] class Worker(
     // make master remove this worker from excluded list.
     logInfo("Worker start to exit immediately")
     workerStatusManager.transitionState(State.InExit)
+    // Reject new writes before the master report, which can block on retries.
+    shutdown.set(true)
     try {
       masterClient.askSync[PbWorkerLostResponse](
         WorkerLost(
@@ -1179,7 +1242,6 @@ private[celeborn] class Worker(
           s"Fail report to master, need wait PartitionLocation auto release: \n$partitionLocationInfo",
           e)
     }
-    shutdown.set(true)
     workerStatusManager.transitionState(State.Exit)
   }
 
